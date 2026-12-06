@@ -410,7 +410,7 @@
   let autoPlaying = false;
   const PLAYBACK_SPEEDS = Object.freeze({
     fast: Object.freeze({key:"fast", label:"快速", waitAfterStepMs:0, compensateStep:false}),
-    standard: Object.freeze({key:"standard", label:"标准", waitAfterStepMs:300, compensateStep:false}),
+    standard: Object.freeze({key:"standard", label:"标准", targetPeriodMs:500, compensateStep:false}),
     slow: Object.freeze({key:"slow", label:"慢速", waitAfterStepMs:600, compensateStep:true})
   });
   let autoDelayMs = 300;
@@ -552,6 +552,7 @@
     const measuredStep = Number.isFinite(Number(stepDurationMs))
       ? Math.max(0, Number(stepDurationMs))
       : 0;
+    if(profile.targetPeriodMs) return Math.max(0, profile.targetPeriodMs - measuredStep);
     return profile.waitAfterStepMs + (profile.compensateStep ? measuredStep : 0);
   }
 
@@ -1525,6 +1526,7 @@
     return observed;
   }
 
+  let lastPaintAt = 0;
   function applySnapshot(next, extra = {}){
     const previousSnapshot = snapshot;
     // 增量快照：grid / relations / exits 属于静态数据，服务端只在初始化时下发，
@@ -1566,6 +1568,12 @@
     snapshot = next;
     startPersonTransition(previousSnapshot, next);
     const observed = refreshStats(extra);
+    // Only throttle expensive views. Keep every step in history and validate every snapshot.
+    if(autoPlaying && selectedPlaybackSpeed().key === "fast" && !sessionFinished &&
+       !observed.overlapCells && !(observed.maxSmoke > 10) && performance.now() - lastPaintAt < 250){
+      return observed;
+    }
+    lastPaintAt = performance.now();
     renderGuidance();
     draw();
     drawInsights(observed);
@@ -2376,7 +2384,7 @@
       const exitDistributionSignature = JSON.stringify(currentExitDistribution);
       if(exitDistributionSignature !== lastExitDistributionSignature){
         lastExitDistributionSignature = exitDistributionSignature;
-        if(Object.keys(currentExitDistribution).length && !result.finished){
+        if(Object.keys(currentExitDistribution).length && !result.finished && !(autoPlaying && playbackProfile.key === "fast")){
           refreshCoreMetrics().catch(error => log(`本步指标未刷新：${error.message}`));
         }
       }
@@ -2458,6 +2466,10 @@
     lastPlaybackWaitMs = autoDelayMs;
     playbackDiagnostics.speed = profile.key;
     playbackDiagnostics.last_wait_ms = autoDelayMs;
+    if(autoDelayMs === 0){
+      void runAutoStep();
+      return;
+    }
     timer = setTimeout(() => {
       void runAutoStep();
     }, autoDelayMs);
@@ -2491,7 +2503,7 @@
       elapsed_ms:0,
       steps_per_second:null
     });
-    setStatus(`连续运行已开始（${profile.label}）：从 step ${Number(snapshot && snapshot.step || 0)} 继续。播放速度只影响页面请求间隔，不改变模型。`, "连续运行");
+    setStatus(`连续运行已开始（${profile.label}）：从 step ${Number(snapshot && snapshot.step || 0)} 继续。快速档全速计算，间隔刷新画面。标准档目标每步 0.5 秒。`, "连续运行");
     setRunControlsBusy(false);
     void runAutoStep();
   }
@@ -2510,6 +2522,11 @@
     pauseRequested = true;
     stopTimer();
     if(activeSession && wasPlaying){
+      if(selectedPlaybackSpeed().key === "fast"){
+        renderGuidance();
+        draw();
+        drawInsights(inspectSnapshot());
+      }
       setStatus(`已暂停：step ${Number(snapshot && snapshot.step || 0)}，当前模拟时间 ${timeValue(snapshot && snapshot.time_s || 0)} s。`, "已暂停");
       refreshRealAnalysis().catch(error => log(`暂停后分析未刷新：${error.message}`));
     }

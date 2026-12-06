@@ -22,7 +22,7 @@ class FinalPlatformPlaybackTests(unittest.TestCase):
             '<option value="standard" selected>标准</option>',
             '<option value="slow">慢速</option>',
             'fast: Object.freeze({key:"fast", label:"快速", waitAfterStepMs:0, compensateStep:false})',
-            'standard: Object.freeze({key:"standard", label:"标准", waitAfterStepMs:300, compensateStep:false})',
+            'standard: Object.freeze({key:"standard", label:"标准", targetPeriodMs:500, compensateStep:false})',
             'slow: Object.freeze({key:"slow", label:"慢速", waitAfterStepMs:600, compensateStep:true})',
         ):
             self.assertIn(marker, self.page)

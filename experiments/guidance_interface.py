@@ -115,7 +115,8 @@ def _entities(raw_entities: Any, width: int, height: int) -> list[tuple[str, tup
     for raw in raw_entities:
         if not isinstance(raw, Mapping):
             continue
-        if raw.get("available") is False or raw.get("passable") is False:
+        if (raw.get("available") is False or raw.get("passable") is False
+                or raw.get("is_open") is False):
             continue
         entity_id = raw.get("exit_entity_id")
         members = raw.get("member_cells")
@@ -284,6 +285,8 @@ def generate_guidance(
     smoke_weight: float = DEFAULT_SMOKE_WEIGHT,
     distance_weight: float = DEFAULT_DISTANCE_WEIGHT,
     valid_for_steps: int = 1,
+    _validated_grid: tuple[int, int, tuple[str, ...]] | None = None,
+    _validated_smoke_field: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     """Return deterministic entity-exit recommendations for one snapshot.
 
@@ -338,8 +341,17 @@ def generate_guidance(
         output.update({"reason_code": "MAX_SMOKE_UNAVAILABLE", "unavailable_reason": "max_smoke_concentration is unavailable in the normalized runtime snapshot"})
         return output
 
-    width, height, cell_types = _normalise_grid(snapshot)
-    smoke_field = _normalise_field(fields.get("smoke_field"), width, height)
+    # The snapshot adapter has already validated its immutable grid layout and
+    # this step's freshly copied smoke matrix.  External callers still take
+    # the full validation path, including mutable snapshot inputs.
+    if _validated_grid is None:
+        width, height, cell_types = _normalise_grid(snapshot)
+    else:
+        width, height, cell_types = _validated_grid
+    smoke_field = (
+        _normalise_field(fields.get("smoke_field"), width, height)
+        if _validated_smoke_field is None else _validated_smoke_field
+    )
     if smoke_field is None:
         output.update({"reason_code": "SMOKE_FIELD_UNAVAILABLE", "unavailable_reason": "smoke_field is unavailable or does not match the normalized grid"})
         return output
