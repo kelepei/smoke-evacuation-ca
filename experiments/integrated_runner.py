@@ -287,6 +287,7 @@ def build_integrated_scenario(
             "smoke_ramp_steps",
             "broadcast_smoke_threshold",
             "information_mode",
+            "guide_enabled",
             "smoke_sigma0",
             "smoke_sigma_grow",
             "smoke_target_intensity",
@@ -362,7 +363,13 @@ def integrated_simulation_factory(
         if seed is not None:
             random.seed(seed)
             np.random.seed(seed)
-        engine = EvacEngine(scenario.config)
+        engine = EvacEngine(
+            scenario.config,
+            # The formal D adapter, C bridge, logger, exports, and browser all
+            # consume engine.smoke_matrix.  Avoid mirroring the same 480x270
+            # values into individual Cell objects on every step.
+            sync_smoke_to_cells=False,
+        )
         c_bridge = CWebRuntimeBridge(engine)
         wrapped = EvacEngineRuntimeAdapter(
             engine,
@@ -381,6 +388,9 @@ def integrated_simulation_factory(
                 "smoke_source_count": scenario.smoke_source_count,
                 "c_runtime_bridge": "C information/group/herding/guide engines",
                 "behavior_input": "C per-step behavior bridge",
+                "cell_smoke_projection": (
+                    "disabled; D reads the authoritative B smoke_matrix"
+                ),
             },
         )
         return wrapped

@@ -201,7 +201,7 @@
   <div class="toolbar" aria-label="仿真运行工具栏">
     <div class="toolbar-row toolbar-primary">
       <button id="initBtn" class="good init-control">初始化仿真</button>
-      <button id="guideToggle" class="primary">疏散指导：开</button>
+      <button id="guideToggle" class="danger">疏散指导：关</button>
       <button id="broadcastToggle" class="good">全局广播：开启</button>
       <div class="spacer"></div>
       <div class="toolbar-time"><span id="topActualRunTime">实际运行 00:00:00.0</span><span id="timeText">Step 0 / 模拟 0.0s</span></div>
@@ -402,7 +402,7 @@
   let snapshot = null;
   let liveHistory = [];
   let activeSession = false;
-  let guideEnabled = true;
+  let guideEnabled = false;
   let broadcastEnabled = true;
   let timer = null;
   let pending = false;
@@ -410,9 +410,10 @@
   let autoPlaying = false;
   const PLAYBACK_SPEEDS = Object.freeze({
     fast: Object.freeze({key:"fast", label:"快速", waitAfterStepMs:0, compensateStep:false}),
-    standard: Object.freeze({key:"standard", label:"标准", waitAfterStepMs:300, compensateStep:false}),
+    standard: Object.freeze({key:"standard", label:"标准", targetPeriodMs:500, compensateStep:false}),
     slow: Object.freeze({key:"slow", label:"慢速", waitAfterStepMs:600, compensateStep:true})
   });
+  const FAST_BATCH_STEPS = 4;
   let autoDelayMs = 300;
   let lastAutoStepDurationMs = null;
   let lastPlaybackWaitMs = null;
@@ -552,6 +553,7 @@
     const measuredStep = Number.isFinite(Number(stepDurationMs))
       ? Math.max(0, Number(stepDurationMs))
       : 0;
+    if(profile.targetPeriodMs) return Math.max(0, profile.targetPeriodMs - measuredStep);
     return profile.waitAfterStepMs + (profile.compensateStep ? measuredStep : 0);
   }
 
@@ -1459,6 +1461,9 @@
     const hasPeople = activeSession && observed.people.length > 0;
     $("peopleCount").textContent = hasPeople ? observed.people.length : "NA";
     const cRuntime = snapshot && snapshot.c_runtime && typeof snapshot.c_runtime === "object" ? snapshot.c_runtime : null;
+    if(cRuntime && typeof cRuntime.guide_enabled === "boolean"){
+      syncGuideToggle(cRuntime.guide_enabled);
+    }
     $("informedCount").textContent = cRuntime ? `${cRuntime.informed_count ?? "NA"} / ${cRuntime.active_person_count ?? "NA"}` : "NA";
     $("guideState").textContent = cRuntime ? (cRuntime.guide_state || "NA") : "NA";
     $("deadCount").textContent = hasPeople ? String(observed.people.filter(person => person && person.is_dead).length) : "NA";
@@ -1525,6 +1530,7 @@
     return observed;
   }
 
+  let lastPaintAt = 0;
   function applySnapshot(next, extra = {}){
     const previousSnapshot = snapshot;
     // 增量快照：grid / relations / exits 属于静态数据，服务端只在初始化时下发，
@@ -1566,6 +1572,12 @@
     snapshot = next;
     startPersonTransition(previousSnapshot, next);
     const observed = refreshStats(extra);
+    // Only throttle expensive views. Keep every step in history and validate every snapshot.
+    if(autoPlaying && selectedPlaybackSpeed().key === "fast" && !sessionFinished &&
+       !observed.overlapCells && !(observed.maxSmoke > 10) && performance.now() - lastPaintAt < 250){
+      return observed;
+    }
+    lastPaintAt = performance.now();
     renderGuidance();
     draw();
     drawInsights(observed);
@@ -2121,6 +2133,20 @@
     }
   }
 
+  function syncGuideToggle(enabled, notify = false){
+    guideEnabled = Boolean(enabled);
+    const button = $("guideToggle");
+    if(!button) return;
+    button.textContent = guideEnabled ? "疏散指导：开" : "疏散指导：关";
+    button.classList.toggle("primary", guideEnabled);
+    button.classList.toggle("danger", !guideEnabled);
+    if(notify){
+      log(guideEnabled
+        ? "疏散指导已开启；C 的真实引导控制从后续步骤生效。"
+        : "疏散指导已关闭；推荐展示仍保留用于分析与审计。");
+    }
+  }
+
   function runtimeParameterPayload(){
     const seedRaw = $("randomSeed").value.trim();
     const randomSeed = seedRaw === "" ? null : Number(seedRaw);
@@ -2338,18 +2364,26 @@
     log("仓库样例初始化成功");
   }
 
-  async function stepOnce(){
+  async function stepOnce(stepCount = 1){
     if(!activeSession){ log("当前只有地图预览，尚未初始化仿真。 "); return; }
     if(pending) return;
+    const requestedSteps = Math.max(1, Math.min(FAST_BATCH_STEPS, Number(stepCount) || 1));
     const manualClock = !autoPlaying && activeRunStartedAt === null;
     const requestGeneration = sessionGeneration;
     if(manualClock) beginRunClock();
     pending = true;
     setRunControlsBusy(true);
     $("stepLatency").textContent = "计算中";
-    setStatus(`正在计算第 ${Number(snapshot && snapshot.step || 0) + 1} 步。\n请勿重置或重复点击。`, "计算中");
+    const firstRequestedStep = Number(snapshot && snapshot.step || 0) + 1;
+    const lastRequestedStep = firstRequestedStep + requestedSteps - 1;
+    setStatus(
+      requestedSteps > 1
+        ? `正在批量计算第 ${firstRequestedStep}–${lastRequestedStep} 步。\n请勿重置或重复点击。`
+        : `正在计算第 ${firstRequestedStep} 步。\n请勿重置或重复点击。`,
+      "计算中"
+    );
     try{
-      const result = await api("/api/session/step", {});
+      const result = await api("/api/session/step", {steps:requestedSteps});
       if(requestGeneration !== sessionGeneration){
         log("旧会话的仿真响应已忽略，未覆盖当前运行状态");
         return;
@@ -2361,7 +2395,7 @@
       const serverTiming = result.diagnostics || {};
       const clientTiming = clientDiagnosticsFor(result) || {};
       const playbackProfile = selectedPlaybackSpeed();
-      $("clientStepTiming").textContent = `后端 ${formatDuration(serverTiming.runtime_step_ms)} · 响应头 ${formatDuration(clientTiming.headers_ms)} · 响应体读取 ${formatDuration(clientTiming.body_read_ms)} · 文本解码 ${formatDuration(clientTiming.text_decode_ms)} · JSON 解析 ${formatDuration(clientTiming.json_parse_ms)} · HTTP ${formatDuration(clientTiming.http_total_ms)} · 应用 ${formatDuration(applySnapshotMs)} · 绘制 ${formatDuration(lastDrawMs)} · 静态网格 ${formatDuration(lastGridDrawMs)} · 烟雾 ${formatDuration(lastSmokeDrawMs)} · 读取响应体 ${formatBytes(clientTiming.response_body_bytes)} · 编码响应体 ${formatBytes(clientTiming.encoded_body_bytes)} · 解码 JSON ${formatBytes(clientTiming.decoded_body_bytes)} · 节奏 ${playbackProfile.label}${autoPlaying ? ` · 上步后等待 ${formatDuration(lastPlaybackWaitMs)}` : ""}`;
+      $("clientStepTiming").textContent = `后端 ${formatDuration(serverTiming.runtime_step_ms)} · 批量推进 ${Number(serverTiming.steps_advanced || result.steps_advanced || 1)} 步 · 响应头 ${formatDuration(clientTiming.headers_ms)} · 响应体读取 ${formatDuration(clientTiming.body_read_ms)} · 文本解码 ${formatDuration(clientTiming.text_decode_ms)} · JSON 解析 ${formatDuration(clientTiming.json_parse_ms)} · HTTP ${formatDuration(clientTiming.http_total_ms)} · 应用 ${formatDuration(applySnapshotMs)} · 绘制 ${formatDuration(lastDrawMs)} · 静态网格 ${formatDuration(lastGridDrawMs)} · 烟雾 ${formatDuration(lastSmokeDrawMs)} · 读取响应体 ${formatBytes(clientTiming.response_body_bytes)} · 编码响应体 ${formatBytes(clientTiming.encoded_body_bytes)} · 解码 JSON ${formatBytes(clientTiming.decoded_body_bytes)} · 节奏 ${playbackProfile.label}${autoPlaying ? ` · 上步后等待 ${formatDuration(lastPlaybackWaitMs)}` : ""}`;
       const currentExitDistribution = {};
       const representation = liveExitUtilizationRepresentation || "legacy_cell";
       observed.people.forEach(person => {
@@ -2376,7 +2410,7 @@
       const exitDistributionSignature = JSON.stringify(currentExitDistribution);
       if(exitDistributionSignature !== lastExitDistributionSignature){
         lastExitDistributionSignature = exitDistributionSignature;
-        if(Object.keys(currentExitDistribution).length && !result.finished){
+        if(Object.keys(currentExitDistribution).length && !result.finished && !(autoPlaying && playbackProfile.key === "fast")){
           refreshCoreMetrics().catch(error => log(`本步指标未刷新：${error.message}`));
         }
       }
@@ -2435,7 +2469,9 @@
     if(!autoPlaying || !activeSession || pending || sessionFinished) return;
     const started = performance.now();
     const previousStep = Number(snapshot && snapshot.step || 0);
-    await stepOnce();
+    const profile = selectedPlaybackSpeed();
+    const requestedSteps = profile.key === "fast" ? FAST_BATCH_STEPS : 1;
+    await stepOnce(requestedSteps);
     lastAutoStepDurationMs = performance.now() - started;
     const currentStep = Number(snapshot && snapshot.step || 0);
     const advanced = Math.max(0, currentStep - previousStep);
@@ -2458,6 +2494,10 @@
     lastPlaybackWaitMs = autoDelayMs;
     playbackDiagnostics.speed = profile.key;
     playbackDiagnostics.last_wait_ms = autoDelayMs;
+    if(autoDelayMs === 0){
+      void runAutoStep();
+      return;
+    }
     timer = setTimeout(() => {
       void runAutoStep();
     }, autoDelayMs);
@@ -2491,7 +2531,7 @@
       elapsed_ms:0,
       steps_per_second:null
     });
-    setStatus(`连续运行已开始（${profile.label}）：从 step ${Number(snapshot && snapshot.step || 0)} 继续。播放速度只影响页面请求间隔，不改变模型。`, "连续运行");
+    setStatus(`连续运行已开始（${profile.label}）：从 step ${Number(snapshot && snapshot.step || 0)} 继续。快速档全速计算，间隔刷新画面。标准档目标每步 0.5 秒。`, "连续运行");
     setRunControlsBusy(false);
     void runAutoStep();
   }
@@ -2510,6 +2550,11 @@
     pauseRequested = true;
     stopTimer();
     if(activeSession && wasPlaying){
+      if(selectedPlaybackSpeed().key === "fast"){
+        renderGuidance();
+        draw();
+        drawInsights(inspectSnapshot());
+      }
       setStatus(`已暂停：step ${Number(snapshot && snapshot.step || 0)}，当前模拟时间 ${timeValue(snapshot && snapshot.time_s || 0)} s。`, "已暂停");
       refreshRealAnalysis().catch(error => log(`暂停后分析未刷新：${error.message}`));
     }
@@ -2661,17 +2706,20 @@
   };
 
   $("guideToggle").onclick = async () => {
-    guideEnabled = !guideEnabled;
-    $("guideToggle").textContent = guideEnabled ? "疏散指导：开" : "疏散指导：关";
-    if(activeSession){
-      try{
-        await api("/api/session/guide", {enabled:guideEnabled});
-        log(`疏散指导已${guideEnabled ? "开启" : "关闭"}`);
-      }catch(error){
-        guideEnabled = !guideEnabled;
-        $("guideToggle").textContent = guideEnabled ? "疏散指导：开" : "疏散指导：关";
-        setStatus(`疏散指导切换失败：${error.message}`, "切换失败");
+    const next = !guideEnabled;
+    try{
+      if(activeSession){
+        const result = await api("/api/session/guide", {enabled:next});
+        syncGuideToggle(Boolean(result.guide_enabled), true);
+        setStatus(result.guide_enabled
+          ? "疏散指导已开启；后续仿真步骤使用真实 C 引导控制。"
+          : "疏散指导已关闭；推荐结果仍用于展示和导出。", "引导控制");
+      }else{
+        syncGuideToggle(next, true);
+        setStatus(next ? "疏散指导已开启，下次初始化生效。" : "疏散指导已关闭，下次初始化生效。", "引导控制");
       }
+    }catch(error){
+      setStatus(`疏散指导切换失败：${error.message}`, "切换失败");
     }
   };
   $("initBtn").onclick = () => initSession().catch(error => setStatus(`仿真初始化失败：${error.message}`, "初始化失败"));
@@ -2714,6 +2762,7 @@
   window.addEventListener("resize", resize);
   resize();
   refreshStats();
+  syncGuideToggle(guideEnabled);
   syncBroadcastToggle(broadcastEnabled);
   setRunControlsBusy(false);
   refreshRunClock();

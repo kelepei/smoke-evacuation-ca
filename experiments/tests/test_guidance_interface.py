@@ -82,6 +82,26 @@ class GuidanceInterfaceTests(unittest.TestCase):
         guidance = generate_guidance(snapshot)
         self.assertEqual("exit_entity_far", guidance["recommendations"][0]["recommended_exit_entity"])
 
+    def test_closed_exit_and_changed_smoke_recompute_recommendations(self) -> None:
+        snapshot = _snapshot()
+        first = generate_guidance(snapshot)
+        self.assertEqual("exit_entity_near", first["recommendations"][0]["recommended_exit_entity"])
+        snapshot["fields"]["smoke_field"][1][2] = 1.0
+        second = generate_guidance(snapshot)
+        self.assertEqual("exit_entity_far", second["recommendations"][0]["recommended_exit_entity"])
+        snapshot["exit_entities"][1]["is_open"] = False
+        third = generate_guidance(snapshot)
+        self.assertEqual("exit_entity_near", third["recommendations"][0]["recommended_exit_entity"])
+        self.assertEqual("exit_entity_far", second["recommendations"][0]["recommended_exit_entity"])
+
+    def test_independent_snapshot_map_does_not_reuse_mutable_grid(self) -> None:
+        original = _snapshot()
+        modified = copy.deepcopy(original)
+        modified["grid"]["cell_type"][1][2] = "wall"
+        modified["grid"]["cell_type"][2][2] = "wall"
+        self.assertEqual("exit_entity_far", generate_guidance(modified)["recommendations"][0]["recommended_exit_entity"])
+        self.assertEqual("exit_entity_near", generate_guidance(original)["recommendations"][0]["recommended_exit_entity"])
+
     def test_contiguous_exit_cells_produce_entity_not_cell_recommendation(self) -> None:
         guidance = generate_guidance(_snapshot(), trigger_mode="manual")
         identifier = guidance["recommendations"][0]["recommended_exit_entity"]

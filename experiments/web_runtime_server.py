@@ -176,6 +176,10 @@ def _control_runtime_config(payload: Mapping[str, Any]) -> dict[str, Any]:
     # D only makes the runtime mode explicit instead of relying on an absent
     # optional payload key.
     config: dict[str, Any] = {"web_mode": True}
+    guide_enabled = payload.get("guide_enabled", False)
+    if not isinstance(guide_enabled, bool):
+        raise WebRuntimeError("guide_enabled must be a boolean")
+    config["guide_enabled"] = guide_enabled
     movement = payload.get("movement")
     if movement is not None:
         if not isinstance(movement, Mapping):
@@ -311,6 +315,18 @@ def _positive_steps(value: Any) -> int:
         return 500
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 5000:
         raise WebRuntimeError("max_steps must be an integer between 1 and 5000")
+    return value
+
+
+def _playback_step_count(value: Any) -> int:
+    if value is None:
+        return 1
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 1 <= value <= 16
+    ):
+        raise WebRuntimeError("steps must be an integer between 1 and 16")
     return value
 
 
@@ -468,9 +484,13 @@ class RuntimeRequestHandler(SimpleHTTPRequestHandler):
                     elif path == "/api/session/sample":
                         response = self._create_repository_sample(payload)
                     elif path == "/api/session/step":
-                        response = self._step_session()
+                        response = self._step_session(
+                            _playback_step_count(payload.get("steps"))
+                        )
                     elif path == "/api/session/broadcast":
                         response = self._set_broadcast_enabled(payload)
+                    elif path == "/api/session/guide":
+                        response = self._set_guide_enabled(payload)
                     elif path == "/api/session/reset":
                         response = self._reset_session()
                     elif path == "/api/session/close":
@@ -876,16 +896,22 @@ class RuntimeRequestHandler(SimpleHTTPRequestHandler):
             raise WebRuntimeError("当前没有活动仿真，请先导入场景地图和人员数据")
         return self.server.session
 
-    def _step_session(self) -> dict[str, Any]:
+    def _step_session(self, requested_steps: int = 1) -> dict[str, Any]:
         session = self._require_session()
         request_started = perf_counter()
-        snapshot = session.runner.step()
+        snapshot = session.runner.current_snapshot
+        steps_advanced = 0
+        while steps_advanced < requested_steps and not session.runner.finished:
+            snapshot = session.runner.step()
+            steps_advanced += 1
+        if snapshot is None:
+            raise WebRuntimeError("active session has no current snapshot")
         runtime_step_ms = (perf_counter() - request_started) * 1000.0
         artifact_write_ms = 0.0
         # The CSV logger already persists every step.  Rebuilding every
         # derived artifact here rereads the whole log and makes one click cost
         # O(steps-so-far); defer it to completion or the explicit analysis API.
-        if session.runner.finished:
+        if steps_advanced and session.runner.finished:
             artifacts_started = perf_counter()
             self._write_run_metadata(
                 session.runner,
@@ -914,9 +940,16 @@ class RuntimeRequestHandler(SimpleHTTPRequestHandler):
             ),
             "snapshot": slim_snapshot,
             "static_fields_omitted": ["grid", "relations"],
+            "steps_advanced": steps_advanced,
             "output_dir": str(session.runner.output_root / snapshot["run_id"]),
             "diagnostics": {
                 "runtime_step_ms": round(runtime_step_ms, 3),
+                "runtime_step_mean_ms": round(
+                    runtime_step_ms / steps_advanced, 3
+                ) if steps_advanced else 0.0,
+                "requested_steps": requested_steps,
+                "steps_advanced": steps_advanced,
+                "intermediate_responses_omitted": max(0, steps_advanced - 1),
                 "artifact_write_ms": round(artifact_write_ms, 3),
                 "payload_prepare_ms": round(payload_prepare_ms, 3),
                 "payload_bytes": payload_bytes,
@@ -939,6 +972,33 @@ class RuntimeRequestHandler(SimpleHTTPRequestHandler):
             "ok": True,
             "broadcast_enabled": enabled,
             "information_mode": "broadcast" if enabled else "local",
+        }
+
+    def _set_guide_enabled(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Toggle C's real guide controller for future simulation steps."""
+
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            raise WebRuntimeError("enabled must be a boolean")
+        session = self._require_session()
+        provider = getattr(session.runner.simulation, "behavior_provider", None)
+        setter = getattr(provider, "set_guide_enabled", None)
+        if not callable(setter):
+            raise WebRuntimeError("active runtime does not expose a guide controller")
+        setter(enabled)
+        runtime_state = getattr(session.runner.simulation, "c_runtime_state", None)
+        return {
+            "ok": True,
+            "guide_enabled": (
+                bool(runtime_state.get("guide_enabled"))
+                if isinstance(runtime_state, Mapping)
+                else enabled
+            ),
+            "guide_state": (
+                runtime_state.get("guide_state")
+                if isinstance(runtime_state, Mapping)
+                else ("disabled" if not enabled else "patrol")
+            ),
         }
 
     def _reset_session(self) -> dict[str, Any]:

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 import numpy as np
 
-from core.schema import Cell, CellType, Exit, Relation
+from core.schema import Cell, CellType, Exit, Grid, Relation
 from experiments.b_runtime_adapter import EvacEngineRuntimeAdapter
 from scenarios.mock_data import build_base_scene
 from simulation.evac_simulation import EvacEngine
@@ -136,6 +137,43 @@ class CaSnapshotAdapterTests(unittest.TestCase):
             next_snapshot["fields"]["smoke_field"],
             self.simulation.smoke_matrix.tolist(),
         )
+
+    def test_guidance_grid_is_reused_without_exposing_mutable_cache(self) -> None:
+        first = self.adapter.capture(self.simulation)
+        cached = self.adapter._guidance_grid
+        self.assertIsNotNone(cached)
+        first["grid"]["cell_type"][0][0] = "changed by caller"
+        self.assertNotEqual("changed by caller", cached[2][0])
+        with patch("experiments.guidance_interface._normalise_grid", side_effect=AssertionError("redundant grid scan")), patch(
+            "experiments.guidance_interface._normalise_field", side_effect=AssertionError("redundant smoke conversion")
+        ):
+            second = self.adapter.capture(self.simulation)
+        self.assertNotEqual("changed by caller", second["grid"]["cell_type"][0][0])
+        self.assertIs(cached, self.adapter._guidance_grid)
+
+    def test_new_grid_and_explicit_map_revision_invalidate_guidance_topology(self) -> None:
+        self.adapter.capture(self.simulation)
+        previous = self.adapter._guidance_grid
+        self.simulation.grid.d_map_revision = 1
+        self.simulation.grid.cells[0].cell_type = CellType.WALL
+        revised = self.adapter.capture(self.simulation)
+        self.assertEqual("wall", revised["grid"]["cell_type"][0][0])
+        self.assertIsNot(previous, self.adapter._guidance_grid)
+        previous = self.adapter._guidance_grid
+        old_grid = self.simulation._engine.grid
+        self.simulation._engine.grid = Grid(
+            width=old_grid.width, height=old_grid.height,
+            cells=[Cell(x=c.x, y=c.y, cell_type=c.cell_type) for c in old_grid.cells],
+        )
+        switched = self.adapter.capture(self.simulation)
+        self.assertIsNot(previous, self.adapter._guidance_grid)
+        self.assertEqual("wall", switched["grid"]["cell_type"][0][0])
+
+    def test_new_adapter_does_not_reuse_previous_session_cache(self) -> None:
+        self.adapter.capture(self.simulation)
+        fresh = CaSnapshotAdapter(run_id="other_session", time_step_s=0.5)
+        fresh.capture(self.simulation)
+        self.assertIsNot(self.adapter._guidance_grid, fresh._guidance_grid)
 
     def test_large_map_fields_are_current_on_every_step(self) -> None:
         width, height = 250, 200

@@ -56,12 +56,25 @@ class EvacEngine:
     """
     MAX_SIM_STEP = 2000  # 最大仿真步数，防止死循环
 
-    def __init__(self, scene: ScenarioConfig):
+    def __init__(
+        self,
+        scene: ScenarioConfig,
+        *,
+        sync_smoke_to_cells: bool = True,
+    ):
+        if not isinstance(sync_smoke_to_cells, bool):
+            raise TypeError("sync_smoke_to_cells must be boolean")
         self.scene: ScenarioConfig = scene
         self.grid: Grid = scene.grid
         self.width = self.grid.width
         self.height = self.grid.height
         self.current_step = 0
+        # Some standalone B consumers read ``Cell.smoke`` directly.  Keep
+        # that compatibility projection enabled by default.  D's integrated
+        # Web runtime reads the authoritative NumPy smoke matrix instead and
+        # can disable the 100k+ per-cell Python assignment without changing
+        # any smoke, risk, movement, logging, or exported snapshot values.
+        self.sync_smoke_to_cells = sync_smoke_to_cells
 
         # 读取仿真单步时间
         self.time_step_s = float(scene.parameters.get("time_step_s", 1.0) or 1.0)
@@ -245,11 +258,12 @@ class EvacEngine:
         smoke_mat = self.smoke_engine.smoke_matrix
         self.smoke_matrix = smoke_mat
 
-        # 同步烟雾浓度到网格对象
-        for cell in self.grid.cells:
-            y, x = cell.y, cell.x
-            if 0 <= y < self.height and 0 <= x < self.width:
-                cell.smoke = smoke_mat[y][x]
+        # 同步烟雾浓度到网格对象（独立 B 调用默认保留兼容语义）。
+        if self.sync_smoke_to_cells:
+            for cell in self.grid.cells:
+                y, x = cell.y, cell.x
+                if 0 <= y < self.height and 0 <= x < self.width:
+                    cell.smoke = smoke_mat[y][x]
 
         # ====================== B08 烟雾警报判断 ======================
         if not self.is_alarm_triggered:

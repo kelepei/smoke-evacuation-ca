@@ -22,6 +22,7 @@ from experiments.web_runtime_server import (
     RuntimeRequestHandler,
     _control_runtime_config,
     _optional_physical_cell_size,
+    _playback_step_count,
     _termination_state,
 )
 
@@ -73,6 +74,19 @@ class WebRuntimeServerTests(unittest.TestCase):
 
     def test_enhanced_web_runtime_enables_documented_source_smoke_semantics(self) -> None:
         self.assertTrue(_control_runtime_config({})["web_mode"])
+
+    def test_guide_control_and_playback_batch_inputs_are_validated(self) -> None:
+        self.assertFalse(_control_runtime_config({})["guide_enabled"])
+        self.assertTrue(
+            _control_runtime_config({"guide_enabled": True})["guide_enabled"]
+        )
+        with self.assertRaisesRegex(Exception, "guide_enabled"):
+            _control_runtime_config({"guide_enabled": 1})
+        self.assertEqual(1, _playback_step_count(None))
+        self.assertEqual(4, _playback_step_count(4))
+        for invalid in (0, 17, True, 1.5):
+            with self.assertRaisesRegex(Exception, "steps"):
+                _playback_step_count(invalid)
 
     def test_academic_cache_key_tracks_run_step_and_contract(self) -> None:
         base = {
@@ -215,13 +229,17 @@ class WebRuntimeServerTests(unittest.TestCase):
                 self.assertEqual(17, initial["random_seed"])
                 self.assertEqual(0.25, initial["time_step"])
                 self.assertEqual(2, len(initial["people"]))
+                self.assertFalse(initial["c_runtime"]["guide_enabled"])
                 self.assertEqual(
                     "场景地图 + 人员数据 + 疏散仿真引擎",
                     initial["adapter_meta"]["input_mode"],
                 )
+                guide_response = post("/api/session/guide", {"enabled": True})
+                self.assertTrue(guide_response["guide_enabled"])
                 stepped_response = post("/api/session/step", {})
                 stepped = stepped_response["snapshot"]
                 self.assertEqual(1, stepped["step"])
+                self.assertTrue(stepped["c_runtime"]["guide_enabled"])
                 self.assertEqual(0.25, stepped["time_s"])
                 smoke_field = stepped["fields"]["smoke_field"]
                 self.assertGreater(max(max(row) for row in smoke_field), 0.0)
@@ -241,6 +259,8 @@ class WebRuntimeServerTests(unittest.TestCase):
                 # Payload size is intentionally not measured by serializing the
                 # full snapshot a second time on every live step.
                 self.assertEqual(0, stepped_response["diagnostics"]["payload_bytes"])
+                self.assertEqual(1, stepped_response["steps_advanced"])
+                self.assertEqual(1, stepped_response["diagnostics"]["requested_steps"])
                 self.assertIn("termination", stepped_response)
                 self.assertEqual("running", stepped_response["termination"]["reason"])
                 self.assertTrue(Path(stepped_response["output_dir"], "final_frame.png").is_file())
@@ -373,6 +393,80 @@ class WebRuntimeServerTests(unittest.TestCase):
                 self.assertEqual("2", lambda_row["N"])
                 self.assertEqual("NA", lambda_row["lambda"])
                 self.assertEqual("not_requested", lambda_row["status"])
+        finally:
+            try:
+                post("/api/session/close", {})
+            finally:
+                server.shutdown()
+                server.close_session()
+                server.server_close()
+                worker.join(timeout=5)
+
+    def test_fast_step_batch_returns_latest_state_and_logs_every_step(self) -> None:
+        server = DWebRuntimeServer(("127.0.0.1", 0), RuntimeRequestHandler, root=Path.cwd())
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+
+        def post(route: str, body: dict[str, object]) -> dict[str, object]:
+            request = Request(
+                base_url + route,
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(request, timeout=10) as response:
+                return json.loads(response.read().decode("utf-8"))
+
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                map_path, population_path = self._write_inputs(Path(raw))
+                initial = post(
+                    "/api/session",
+                    {
+                        "map_file": {
+                            "name": map_path.name,
+                            "text": map_path.read_text(encoding="utf-8"),
+                        },
+                        "population_file": {
+                            "name": population_path.name,
+                            "text": population_path.read_text(encoding="utf-8"),
+                        },
+                        "max_steps": 5,
+                        "random_seed": 17,
+                        "time_step_s": 0.25,
+                        "guide_enabled": True,
+                    },
+                )
+                self.assertTrue(initial["snapshot"]["c_runtime"]["guide_enabled"])
+                batched = post("/api/session/step", {"steps": 3})
+                self.assertEqual(3, batched["snapshot"]["step"])
+                self.assertEqual(3, batched["steps_advanced"])
+                self.assertEqual(3, batched["diagnostics"]["requested_steps"])
+                self.assertEqual(
+                    2,
+                    batched["diagnostics"]["intermediate_responses_omitted"],
+                )
+                self.assertNotIn("grid", batched["snapshot"])
+                final_batch = post("/api/session/step", {"steps": 4})
+                self.assertTrue(final_batch["finished"])
+                self.assertEqual(5, final_batch["snapshot"]["step"])
+                self.assertEqual(2, final_batch["steps_advanced"])
+                self.assertEqual(
+                    "max_steps_reached", final_batch["termination"]["reason"]
+                )
+                with Path(batched["output_dir"], "people_log.csv").open(
+                    encoding="utf-8"
+                ) as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual(12, len(rows))
+                self.assertEqual(
+                    {"0", "1", "2", "3", "4", "5"},
+                    {row["step"] for row in rows},
+                )
+                self.assertEqual(
+                    "disabled; D reads the authoritative B smoke_matrix",
+                    initial["snapshot"]["adapter_meta"]["cell_smoke_projection"],
+                )
         finally:
             try:
                 post("/api/session/close", {})

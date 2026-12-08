@@ -8,10 +8,11 @@ a compatibility fallback.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from enum import Enum
 import math
 from numbers import Integral, Real
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 import numpy as np
 
@@ -57,6 +58,15 @@ def _json_compatible(value: Any) -> Any:
     value = _enum_storage_value(value)
     if value is None or isinstance(value, (str, bool)):
         return value
+    # Snapshot payloads are overwhelmingly built-in dict/list containers.
+    # Handle those before the numeric ABC and NumPy protocol probes below;
+    # otherwise every nested value pays several expensive subclass checks.
+    # The generic Mapping/list branches remain for duck-typed upstream data.
+    value_type = type(value)
+    if value_type is dict:
+        return {str(key): _json_compatible(item) for key, item in value.items()}
+    if value_type in (list, tuple):
+        return [_json_compatible(item) for item in value]
     if isinstance(value, Integral):
         return int(value)
     if isinstance(value, Real):
@@ -284,6 +294,11 @@ class CaSnapshotAdapter:
         # runner.  Keeping its already-validated browser representation avoids
         # rebuilding 100k+ static cell types on every D snapshot.
         self._static_grid: dict[str, Any] | None = None
+        # The normalised guidance topology belongs to this runner, not to the
+        # mutable snapshot handed to callers. No cross-session identity cache.
+        self._guidance_grid: tuple[int, int, tuple[str, ...]] | None = None
+        self._grid_source: Any = None
+        self._grid_revision: Any = None
 
     def _movement_metrics(self, simulation: Any, people: list[dict[str, Any]]) -> dict[str, Any]:
         """D 侧行为指标：换出口 / 冲突 / 出口使用。
@@ -344,7 +359,9 @@ class CaSnapshotAdapter:
                 f"grid.cells must contain exactly {width * height} cells"
             )
 
-        if self._static_grid is None:
+        grid_revision = getattr(grid, "d_map_revision", None)
+        if (self._static_grid is None or grid is not self._grid_source
+                or grid_revision != self._grid_revision):
             cell_type: list[list[Any]] = []
             for y in range(height):
                 row: list[Any] = []
@@ -377,6 +394,12 @@ class CaSnapshotAdapter:
                 "cell_type": cell_type,
                 "alarm_cells": alarm_cells,
             }
+            self._grid_source = grid
+            self._grid_revision = grid_revision
+            self._guidance_grid = (
+                width, height,
+                tuple(str(value).strip().lower() for row in cell_type for value in row),
+            )
 
         step = int(getattr(simulation, "current_step", 0))
         if step < 0:
@@ -776,7 +799,11 @@ class CaSnapshotAdapter:
         from experiments.guidance_interface import GuidanceError, generate_guidance, unavailable_guidance
 
         try:
-            payload["guidance"] = generate_guidance(payload)
+            payload["guidance"] = generate_guidance(
+                payload,
+                _validated_grid=self._guidance_grid,
+                _validated_smoke_field=smoke_field if smoke_field else None,
+            )
         except GuidanceError as exc:
             payload["guidance"] = unavailable_guidance(payload, str(exc))
         # ``smoke_field`` has already been checked and normalized to Python
@@ -786,6 +813,13 @@ class CaSnapshotAdapter:
         static_grid = payload.pop("grid")
         smoke_field = payload["fields"].pop("smoke_field")
         normalized = _json_compatible(payload)
-        normalized["grid"] = static_grid
+        # Keep the internal static representation private. The public snapshot
+        # is mutable; an editor/test must not corrupt later snapshots or the
+        # immutable guidance topology by changing a previously returned row.
+        normalized["grid"] = {
+            **static_grid,
+            "cell_type": [row.copy() for row in static_grid["cell_type"]],
+            "alarm_cells": [marker.copy() for marker in static_grid["alarm_cells"]],
+        }
         normalized["fields"]["smoke_field"] = smoke_field
         return normalized

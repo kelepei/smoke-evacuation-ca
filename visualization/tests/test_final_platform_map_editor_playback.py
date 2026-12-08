@@ -22,7 +22,7 @@ class FinalPlatformPlaybackTests(unittest.TestCase):
             '<option value="standard" selected>标准</option>',
             '<option value="slow">慢速</option>',
             'fast: Object.freeze({key:"fast", label:"快速", waitAfterStepMs:0, compensateStep:false})',
-            'standard: Object.freeze({key:"standard", label:"标准", waitAfterStepMs:300, compensateStep:false})',
+            'standard: Object.freeze({key:"standard", label:"标准", targetPeriodMs:500, compensateStep:false})',
             'slow: Object.freeze({key:"slow", label:"慢速", waitAfterStepMs:600, compensateStep:true})',
         ):
             self.assertIn(marker, self.page)
@@ -36,7 +36,8 @@ class FinalPlatformPlaybackTests(unittest.TestCase):
         ]
         for marker in (
             "if(!autoPlaying || !activeSession || pending || sessionFinished) return;",
-            "await stepOnce();",
+            'const requestedSteps = profile.key === "fast" ? FAST_BATCH_STEPS : 1;',
+            "await stepOnce(requestedSteps);",
             "if(!autoPlaying || pending || sessionFinished) return;",
             "scheduleNextStep();",
             "if(!autoPlaying || !activeSession || pending || sessionFinished || timer !== null) return;",
@@ -46,6 +47,38 @@ class FinalPlatformPlaybackTests(unittest.TestCase):
             self.assertIn(marker, scheduler)
         self.assertNotIn("setInterval", scheduler)
         self.assertNotIn("Promise.all([stepOnce", scheduler)
+
+    def test_fast_mode_batches_only_transport_and_keeps_single_step_modes(self) -> None:
+        self.assertIn("const FAST_BATCH_STEPS = 4;", self.page)
+        self.assertIn(
+            'const requestedSteps = profile.key === "fast" ? FAST_BATCH_STEPS : 1;',
+            self.page,
+        )
+        self.assertIn(
+            'await api("/api/session/step", {steps:requestedSteps});', self.page
+        )
+        self.assertIn("playbackDiagnostics.completed_steps += advanced;", self.page)
+        self.assertIn(
+            "批量推进 ${Number(serverTiming.steps_advanced || result.steps_advanced || 1)} 步",
+            self.page,
+        )
+
+    def test_page_guide_toggle_calls_the_real_runtime_controller(self) -> None:
+        self.assertIn(
+            '<button id="guideToggle" class="danger">疏散指导：关</button>',
+            self.page,
+        )
+        self.assertIn("let guideEnabled = false;", self.page)
+        self.assertIn("guide_enabled:guideEnabled", self.page)
+        self.assertIn(
+            'await api("/api/session/guide", {enabled:next});', self.page
+        )
+        self.assertIn(
+            "syncGuideToggle(Boolean(result.guide_enabled), true);", self.page
+        )
+        self.assertIn(
+            'typeof cRuntime.guide_enabled === "boolean"', self.page
+        )
 
     def test_slow_mode_compensates_the_measured_step_duration(self) -> None:
         self.assertIn(

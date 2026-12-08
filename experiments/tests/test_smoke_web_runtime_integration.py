@@ -78,6 +78,37 @@ class SmokeWebRuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(smoke["fields"]["smoke_field"][2][2], 1.0)
         self.assertEqual(baseline["fields"]["smoke_field"][2][2], 0.0)
 
+    def test_cell_smoke_compatibility_projection_can_be_disabled_for_d(self) -> None:
+        def run(sync_smoke_to_cells: bool):
+            grid = _grid()
+            grid.cells[2 * grid.width + 6].cell_type = CellType.EXIT
+            scene = ScenarioConfig(
+                scenario_id="smoke-projection",
+                grid=grid,
+                exits=[Exit(id="exit_1", x=6, y=2)],
+                persons=[Person(id=1, x=1, y=2, info_state="INFORMED")],
+                smoke_sources=[SmokeSource(x=2, y=2, intensity=1.0)],
+                parameters={"time_step_s": 0.5, "random_seed": 42},
+            )
+            engine = EvacEngine(
+                scene, sync_smoke_to_cells=sync_smoke_to_cells
+            )
+            adapter = EvacEngineRuntimeAdapter(engine)
+            adapter.step()
+            snapshot = CaSnapshotAdapter(
+                run_id="projection-test", time_step_s=0.5, random_seed=42
+            ).capture(adapter)
+            source_cell = grid.cells[2 * grid.width + 2]
+            return float(source_cell.smoke), snapshot
+
+        mirrored_smoke, mirrored = run(True)
+        skipped_smoke, skipped = run(False)
+        self.assertEqual(1.0, mirrored_smoke)
+        self.assertEqual(0.0, skipped_smoke)
+        self.assertEqual(mirrored["people"], skipped["people"])
+        self.assertEqual(mirrored["fields"], skipped["fields"])
+        self.assertEqual(mirrored["metrics"], skipped["metrics"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -180,7 +180,7 @@ class FinalPlatformMapEditorPageTests(unittest.TestCase):
         self.assertNotIn("response.clone()", api_body)
 
     def test_client_timing_uses_na_for_unmeasured_values_and_ignores_stale_sessions(self) -> None:
-        step_body = self.page[self.page.index("async function stepOnce()") : self.page.index("function scheduleNextStep()")]
+        step_body = self.page[self.page.index("async function stepOnce(") : self.page.index("function scheduleNextStep()")]
         for marker in (
             "let lastDrawMs = null",
             "let lastGridDrawMs = null",
@@ -315,7 +315,7 @@ class FinalPlatformMapEditorPageTests(unittest.TestCase):
             self.assertIn(marker, self.page)
 
     def test_animation_loop_defers_expensive_analysis_until_pause_or_completion(self) -> None:
-        step_body = self.page[self.page.index("async function stepOnce()") : self.page.index("function scheduleNextStep()")]
+        step_body = self.page[self.page.index("async function stepOnce(") : self.page.index("function scheduleNextStep()")]
         self.assertNotIn("refreshLogLayers()", step_body)
         self.assertIn("if(result.finished)", step_body)
         self.assertIn("refreshRealAnalysis()", step_body)
